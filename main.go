@@ -15,10 +15,18 @@
 //	- Deleter = konsumen paralel: bertindak begitu ada hit, tanpa nunggu scan selesai.
 //	- Cancel: SIGINT/SIGTERM (Ctrl+C) menghentikan seluruh worker secara graceful.
 //
-// Deteksi 3 lapis (sama seperti versi PowerShell):
+// Cakupan file: .vbs DAN .vbe (encoded VBScript), di semua drive + path UNC (-paths).
+//
+// Deteksi 3 lapis:
 //  1. Hash SHA256 == spesimen  -> karantina (atau hapus jika -hardDelete).
 //  2. >= 3 signature string     -> SELALU dikarantina (mungkin varian, jangan hapus).
 //  3. nama == folder induk saja -> hanya dilaporkan, WAJIB dibaca manusia.
+//
+// Remediasi (Windows, saat -remediate):
+//   - kill wscript/cscript, disable WSH 64-bit + Wow6432Node (-disableWSH),
+//   - bersihkan Run/RunOnce di HKLM/HKCU + semua NTUSER hive offline: hapus HANYA
+//     value yang merujuk file worm (hash/signature) atau dangling wscript+.vbs;
+//     sisanya dilaporkan (kecuali -skipRunKeys).
 //
 // DEFAULT AMAN: tanpa -remediate hanya memindai & melapor (tidak mengubah apa pun).
 //
@@ -93,6 +101,7 @@ type Config struct {
 	HardDelete    bool
 	DisableWSH    bool
 	KillProcs     bool
+	SkipRunKeys   bool
 	QuarantineDir string
 }
 
@@ -167,7 +176,7 @@ func (c *Cleaner) Run(ctx context.Context) {
 	c.summary(time.Since(start))
 }
 
-// preActions: kill proses & matikan WSH (hanya saat remediate).
+// preActions: kill proses, matikan WSH, bersihkan Run key (hanya saat remediate).
 func (c *Cleaner) preActions() {
 	if c.cfg.KillProcs {
 		// Best-effort: taskkill mengembalikan error bila proses tak ada -> diabaikan sengaja.
@@ -176,16 +185,31 @@ func (c *Cleaner) preActions() {
 		c.logf("ACTION", "Proses wscript.exe/cscript.exe dihentikan (jika ada).")
 	}
 	if c.cfg.DisableWSH {
-		err := runCmd("reg", "add",
-			`HKLM\SOFTWARE\Microsoft\Windows Script Host\Settings`,
-			"/v", "Enabled", "/t", "REG_DWORD", "/d", "0", "/f")
-		if err != nil {
+		c.disableWSH()
+	}
+	if !c.cfg.SkipRunKeys {
+		c.cleanRunKeys() // no-op di non-Windows (lihat registry_*.go)
+	}
+}
+
+// disableWSH mematikan Windows Script Host di view 64-bit DAN 32-bit (Wow6432Node),
+// karena wscript.exe 32-bit (SysWOW64) membaca key Wow6432Node.
+func (c *Cleaner) disableWSH() {
+	keys := []string{
+		`HKLM\SOFTWARE\Microsoft\Windows Script Host\Settings`,
+		`HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows Script Host\Settings`,
+	}
+	ok := true
+	for _, k := range keys {
+		if err := runCmd("reg", "add", k, "/v", "Enabled", "/t", "REG_DWORD", "/d", "0", "/f"); err != nil {
+			ok = false
 			c.errs.Add(1)
-			c.logf("ERROR", "Gagal menonaktifkan WSH: %v", err)
-		} else {
-			c.logf("ACTION", "HARDENING: Windows Script Host dinonaktifkan (Enabled=0). Semua .vbs tak bisa dieksekusi.")
-			c.logf("WARN", "VBScript SAH (mis. ManageEngine) juga berhenti. Whitelist/enable ulang setelah bersih.")
+			c.logf("ERROR", "Gagal menonaktifkan WSH di %s: %v", k, err)
 		}
+	}
+	if ok {
+		c.logf("ACTION", "HARDENING: WSH dinonaktifkan (64-bit + Wow6432Node). Semua .vbs/.vbe tak bisa dieksekusi.")
+		c.logf("WARN", "VBScript SAH (mis. ManageEngine) juga berhenti. Whitelist/enable ulang setelah bersih.")
 	}
 }
 
@@ -218,7 +242,7 @@ func (c *Cleaner) processDir(dir string, q *workQueue) {
 			q.Add(full)
 			continue
 		}
-		if strings.EqualFold(filepath.Ext(e.Name()), ".vbs") {
+		if isScriptExt(e.Name()) {
 			c.classify(full, dir)
 		}
 	}
@@ -337,8 +361,9 @@ func main() {
 		hitBuffer      = flag.Int("hitBuffer", 1024, "Ukuran buffer channel hit (fan-in)")
 		remediate      = flag.Bool("remediate", false, "Lakukan tindakan. Tanpa ini: hanya pindai & lapor")
 		hardDelete     = flag.Bool("hardDelete", false, "Hapus permanen (hanya untuk cocokan hash persis)")
-		disableWSH     = flag.Bool("disableWSH", false, "Nonaktifkan Windows Script Host (reg Enabled=0)")
+		disableWSH     = flag.Bool("disableWSH", false, "Nonaktifkan Windows Script Host 64-bit + Wow6432Node (reg Enabled=0)")
 		killProcs      = flag.Bool("killProcs", false, "taskkill wscript.exe / cscript.exe")
+		skipRunKeys    = flag.Bool("skipRunKeys", false, "Lewati pembersihan Run/RunOnce di semua NTUSER hive")
 		quarDir        = flag.String("quarantine", `C:\VBSWorm_Quarantine`, "Folder karantina")
 		logPath        = flag.String("log", "", "File log (default: <quarantine>\\vbsworm_<ts>.log)")
 	)
@@ -374,6 +399,7 @@ func main() {
 		HardDelete:    *hardDelete,
 		DisableWSH:    *disableWSH,
 		KillProcs:     *killProcs,
+		SkipRunKeys:   *skipRunKeys,
 		QuarantineDir: *quarDir,
 	}
 
@@ -513,6 +539,16 @@ func lastElem(path string) string {
 func baseNoExt(path string) string {
 	b := lastElem(path)
 	return strings.TrimSuffix(b, filepath.Ext(b))
+}
+
+// isScriptExt: file yang disapu = .vbs (VBScript) atau .vbe (encoded VBScript).
+func isScriptExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".vbs", ".vbe":
+		return true
+	default:
+		return false
+	}
 }
 
 func buildRoots(csv string, all bool) []string {

@@ -36,6 +36,14 @@ SHA256  e488734f31e6647ae4557cf4d752955180cdc28d1883c6d45e5104b6433021f8
 
 This means a slightly modified variant (changed timestamp, comment, or message text) is still caught by the signature layer even when its hash no longer matches — more reliable than fuzzy hashing for tiny text files.
 
+Both `.vbs` and `.vbe` (encoded VBScript) are scanned.
+
+### Persistence & hardening (Windows, on `-remediate`)
+
+- **Kills** running `wscript.exe` / `cscript.exe`.
+- **Disables Windows Script Host** in both the 64-bit and 32-bit (`Wow6432Node`) views with `-disableWSH`, so no `.vbs`/`.vbe` can execute at all.
+- **Cleans `Run` / `RunOnce`** autostart entries across HKLM, the active user (HKCU), and **every offline `NTUSER.DAT` hive** — but only removes a value when its referenced script **matches the worm** (hash or signature) or is a dangling `wscript`+`.vbs` entry. Everything else is reported for review, never blindly deleted. Skip with `-skipRunKeys`.
+
 ---
 
 ## Install / build
@@ -102,12 +110,13 @@ Re-run the scan (Step 1). A clean environment reports `0` across all three detec
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-paths` | — | Comma-separated roots, e.g. `"C:\,D:\"` |
+| `-paths` | — | Comma-separated roots, incl. UNC shares, e.g. `"C:\,\\srv\bib,\\srv\fa"` |
 | `-allDrives` | false | Scan every existing drive letter `A:`..`Z:` |
 | `-remediate` | false | Act. Without it: scan & report only |
 | `-hardDelete` | false | Permanently delete (exact-hash matches only) |
-| `-disableWSH` | false | Disable Windows Script Host (`Enabled=0`) |
+| `-disableWSH` | false | Disable Windows Script Host, 64-bit + `Wow6432Node` |
 | `-killProcs` | false | `taskkill` wscript.exe / cscript.exe |
+| `-skipRunKeys` | false | Skip `Run`/`RunOnce` cleanup across NTUSER hives |
 | `-IncludeRemovable` | false | Include USB / removable drives |
 | `-scanWorkers` | #CPU | Scanner goroutines (step 1) |
 | `-deleteWorkers` | 4 | Deleter goroutines (step 2) |

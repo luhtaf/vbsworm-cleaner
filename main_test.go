@@ -46,6 +46,28 @@ func TestCountSignatures(t *testing.T) {
 	}
 }
 
+func TestIsScriptExt(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"a.vbs", true},
+		{"a.VBS", true},
+		{"a.vbe", true},
+		{"a.VbE", true},
+		{"a.js", false},
+		{"a.txt", false},
+		{"noext", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isScriptExt(tc.name); got != tc.want {
+				t.Errorf("isScriptExt(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSanitize(t *testing.T) {
 	got := sanitize(`C:\a b\c.vbs`)
 	want := "C__a_b_c.vbs"
