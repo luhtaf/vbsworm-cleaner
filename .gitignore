@@ -1,0 +1,16 @@
+# Binaries
+*.exe
+*.exe~
+vbsworm-cleaner
+/dist/
+
+# Logs & quarantine (never commit malware samples or run artifacts)
+*.log
+*_Quarantine/
+*.quarantine
+*.vbs
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
