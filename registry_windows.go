@@ -5,11 +5,11 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 )
 
@@ -51,7 +51,7 @@ func (c *Cleaner) scrubOfflineHives() {
 	if err != nil {
 		return
 	}
-	for _, u := range entries {
+	for i, u := range entries {
 		if !u.IsDir() {
 			continue
 		}
@@ -59,7 +59,10 @@ func (c *Cleaner) scrubOfflineHives() {
 		if _, err := os.Stat(hive); err != nil {
 			continue
 		}
-		tag := "vbsworm_" + tagSanitize(u.Name())
+		// Index i menjamin tag unik antar user (tagSanitize saja bisa tabrakan:
+		// "john.doe" & "johndoe" -> sama).
+		tag := fmt.Sprintf("vbsworm_%d_%s", i, tagSanitize(u.Name()))
+		_ = runCmd("reg", "unload", `HKU\`+tag) // buang mount stale dari run sebelumnya (best-effort)
 		// Hive user aktif terkunci -> reg load gagal -> dilewati (user aktif sudah via HKCU).
 		if err := runCmd("reg", "load", `HKU\`+tag, hive); err != nil {
 			continue
@@ -67,14 +70,19 @@ func (c *Cleaner) scrubOfflineHives() {
 		for _, sk := range userRunSubkeys {
 			c.scrubRunKey(`HKU\` + tag + `\` + sk)
 		}
-		// Lepas handle sebelum unload (hindari "hive is in use").
-		runtime.GC()
+		// reg query/delete adalah proses terpisah yang sudah exit -> tak ada handle
+		// Go ke hive, unload langsung bisa (tanpa trik GC ala .NET).
 		if err := runCmd("reg", "unload", `HKU\`+tag); err != nil {
 			c.logf("WARN", "Gagal unload hive %s: %v", tag, err)
 		}
 	}
 }
 
+// LIMITASI: output reg.exe memakai console OEM code page. Path Run value yang
+// mengandung karakter non-ASCII (username/folder ber-aksen/Cyrillic/CJK) bisa
+// ter-mangle saat di-string sebagai UTF-8, sehingga os.Stat gagal dan worm-nya
+// hanya dilaporkan (tak dihapus). Fail-safe (tak pernah salah-hapus). Deteksi
+// FILE worm tetap akurat karena scan filesystem memakai Windows API (UTF-16).
 func (c *Cleaner) scrubRunKey(fullKey string) {
 	out, err := exec.Command("reg", "query", fullKey).Output()
 	if err != nil {
@@ -90,47 +98,53 @@ func (c *Cleaner) scrubRunKey(fullKey string) {
 		if ref == "" {
 			continue // value tidak merujuk .vbs/.vbe
 		}
-		worm, exists := fileMatchesWorm(ref)
-		invokesWSH := strings.Contains(strings.ToLower(data), "wscript") ||
-			strings.Contains(strings.ToLower(data), "cscript")
-		switch {
-		case worm:
-			c.deleteRunValue(fullKey, name, ref, "file worm")
-		case !exists && invokesWSH:
-			c.deleteRunValue(fullKey, name, ref, "dangling wscript+.vbs")
-		default:
+		// Hapus HANYA bila file yang dirujuk benar-benar ada DAN cocok worm.
+		// Entri "dangling" (file tak ada) TIDAK dihapus otomatis: ekstraksi path
+		// dari command tak-terkutip bisa salah -> risiko hapus autostart sah.
+		if fileMatchesWorm(ref) {
+			c.deleteRunValue(fullKey, name, ref)
+		} else {
 			c.variants.Add(1)
 			c.logf("VARIANT", "RUN value merujuk script (REVIEW, tak dihapus): [%s] %s = %s", fullKey, name, data)
 		}
 	}
 }
 
-func (c *Cleaner) deleteRunValue(key, name, ref, why string) {
+func (c *Cleaner) deleteRunValue(key, name, ref string) {
 	if !c.cfg.Remediate {
-		c.logf("FOUND", "RUN worm-persistence (%s): [%s] %s -> %s", why, key, name, ref)
+		c.logf("FOUND", "RUN worm-persistence: [%s] %s -> %s", key, name, ref)
 		return
 	}
-	if err := runCmd("reg", "delete", key, "/v", name, "/f"); err != nil {
+	// Value default butuh /ve, bukan /v "(Default)".
+	args := []string{"delete", key, "/v", name, "/f"}
+	if strings.EqualFold(name, "(Default)") {
+		args = []string{"delete", key, "/ve", "/f"}
+	}
+	if err := runCmd("reg", args...); err != nil {
 		c.errs.Add(1)
 		c.logf("ERROR", "Gagal hapus RUN value [%s] %s: %v", key, name, err)
 		return
 	}
 	c.acted.Add(1)
-	c.logf("ACTION", "HAPUS RUN value (%s): [%s] %s", why, key, name)
+	c.logf("ACTION", "HAPUS RUN value (file worm): [%s] %s", key, name)
 }
 
-// fileMatchesWorm: true jika file cocok hash spesimen atau >= sigThreshold signature.
-// exists=false jika file tak dapat dibaca (mis. sudah dihapus / path tidak valid).
-func fileMatchesWorm(path string) (worm, exists bool) {
+// fileMatchesWorm: true jika file dirujuk ada, tak terlalu besar, dan cocok
+// hash spesimen atau >= sigThreshold signature.
+func fileMatchesWorm(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() > maxScanSize {
+		return false
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false, false
+		return false
 	}
 	sum := sha256.Sum256(data)
 	if strings.EqualFold(hex.EncodeToString(sum[:]), knownHash) {
-		return true, true
+		return true
 	}
-	return countSignatures(data) >= sigThreshold, true
+	return countSignatures(data) >= sigThreshold
 }
 
 func tagSanitize(s string) string {

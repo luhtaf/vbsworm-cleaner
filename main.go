@@ -44,6 +44,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -67,6 +68,7 @@ import (
 const (
 	knownHash    = "e488734f31e6647ae4557cf4d752955180cdc28d1883c6d45e5104b6433021f8"
 	sigThreshold = 3
+	maxScanSize  = 8 << 20 // 8 MB: file lebih besar dilewati (worm VBS berukuran ~KB)
 )
 
 // signatures = string invarian worm (ala YARA, tanpa dependensi). Menangkap
@@ -124,6 +126,13 @@ func NewCleaner(cfg Config, logger *log.Logger) *Cleaner {
 	if cfg.HitBuffer <= 0 {
 		cfg.HitBuffer = 1024
 	}
+	// Clamp worker >= 1: deleteWorkers=0 akan bikin scanner block saat channel penuh (deadlock).
+	if cfg.ScanWorkers < 1 {
+		cfg.ScanWorkers = 1
+	}
+	if cfg.DeleteWorkers < 1 {
+		cfg.DeleteWorkers = 1
+	}
 	return &Cleaner{cfg: cfg, log: logger, hits: make(chan Hit, cfg.HitBuffer)}
 }
 
@@ -153,6 +162,9 @@ func (c *Cleaner) Run(ctx context.Context) {
 	q := newWorkQueue()
 	for _, r := range c.cfg.Roots {
 		q.Add(r)
+	}
+	if len(c.cfg.Roots) == 0 {
+		q.Cancel() // tanpa root, pending tetap 0 -> scanner akan block selamanya di cond.Wait
 	}
 	// Batalkan antrean saat ctx selesai (Ctrl+C) -> scanner keluar cepat.
 	go func() {
@@ -238,19 +250,31 @@ func (c *Cleaner) processDir(dir string, q *workQueue) {
 	}
 	for _, e := range entries {
 		full := filepath.Join(dir, e.Name())
+		if e.Type()&os.ModeSymlink != 0 {
+			continue // jangan ikuti junction/symlink -> cegah loop tak hingga (mis. junction AppData)
+		}
 		if e.IsDir() {
 			q.Add(full)
 			continue
 		}
 		if isScriptExt(e.Name()) {
-			c.classify(full, dir)
+			var size int64 = -1
+			if info, err := e.Info(); err == nil {
+				size = info.Size()
+			}
+			c.classify(full, dir, size)
 		}
 	}
 }
 
 // classify baca file sekali, hitung hash + cek signature + pola nama.
-func (c *Cleaner) classify(path, dir string) {
+// size = ukuran file (-1 bila tak diketahui); file > maxScanSize dilewati.
+func (c *Cleaner) classify(path, dir string, size int64) {
 	c.scanned.Add(1)
+	if size > maxScanSize {
+		c.logf("WARN", "Lewati (terlalu besar, %d byte, worm ~KB): %s", size, path)
+		return
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		c.errs.Add(1)
@@ -310,7 +334,7 @@ func (c *Cleaner) act(hit Hit, allowDelete bool) {
 		c.logf("ERROR", "Gagal buat folder karantina: %v", err)
 		return
 	}
-	dest := filepath.Join(c.cfg.QuarantineDir, sanitize(hit.Path)+".quarantine")
+	dest := filepath.Join(c.cfg.QuarantineDir, sanitize(hit.Path)+"."+pathTag(hit.Path)+".quarantine")
 	if err := moveFile(hit.Path, dest); err != nil {
 		c.errs.Add(1)
 		c.logf("ERROR", "Gagal karantina %s: %v", hit.Path, err)
@@ -516,15 +540,33 @@ func (q *workQueue) Cancel() {
 
 // ---- Util murni ----
 
+// sigBytes = signatures dalam bentuk []byte (precompute sekali) agar bytes.Contains
+// tak perlu menyalin seluruh isi file ke string tiap pemanggilan.
+var sigBytes = func() [][]byte {
+	b := make([][]byte, len(signatures))
+	for i, s := range signatures {
+		b[i] = []byte(s)
+	}
+	return b
+}()
+
 func countSignatures(data []byte) int {
-	body := string(data)
 	n := 0
-	for _, s := range signatures {
-		if strings.Contains(body, s) {
+	for _, s := range sigBytes {
+		if bytes.Contains(data, s) {
 			n++
 		}
 	}
 	return n
+}
+
+// pathTag = 12 hex pertama dari sha256(PATH). Uniquifier deterministik PER PATH,
+// jadi dua path berbeda yang sanitize()-nya kebetulan sama tetap punya nama
+// karantina berbeda. (Memakai hash isi file tidak cukup: untuk cocokan hash
+// persis, hash isi selalu = knownHash sehingga suffix jadi konstan.)
+func pathTag(path string) string {
+	sum := sha256.Sum256([]byte(path))
+	return hex.EncodeToString(sum[:])[:12]
 }
 
 // lastElem mengembalikan elemen terakhir path, memecah pada '/' MAUPUN '\',
@@ -610,9 +652,13 @@ func moveFile(src, dst string) (err error) {
 }
 
 // clearAttrs buang read-only/hidden/system agar file bisa dipindah/dihapus.
+// Memanggil attrib.exe LANGSUNG (bukan lewat `cmd /c`): path bisa mengandung
+// nama folder yang dikontrol attacker (worm dinamai sesuai folder), dan metachar
+// cmd (& | < > ^) pada path tanpa spasi akan dieksekusi oleh cmd.exe -> RCE.
+// attrib.exe menerima path sebagai satu argumen, tanpa parsing shell.
 func clearAttrs(path string) {
-	_ = os.Chmod(path, 0o666)                                 // best-effort
-	_ = runCmd("cmd", "/c", "attrib", "-r", "-s", "-h", path) // best-effort (Windows)
+	_ = os.Chmod(path, 0o666)                    // best-effort
+	_ = runCmd("attrib", "-r", "-s", "-h", path) // best-effort (Windows), tanpa cmd.exe
 }
 
 func sanitize(p string) string {
